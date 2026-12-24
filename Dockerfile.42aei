@@ -3,11 +3,17 @@
 # What the change does: the node service reports the zone of its node
 # (topology.kubernetes.io/zone), and CreateVolume writes the zone of the first
 # preferred, or else requisite, topology on each new volume. It refuses a
-# topology without a zone.
+# topology without a zone. The node service does not start on a node without a
+# zone label.
 #
 # Why it exists: the upstream driver reports no topology, so a pod can be
 # scheduled in a zone where its volume cannot be attached. See
 # https://github.com/kubevirt/csi-driver/issues/66
+#
+# The image also has upstream's commit 404b8ccb50e5ae2340482492b852b5d237c21909,
+# which our base does not have yet: a new volume whose DataVolume is in phase
+# PendingPopulation counts as provisionable, so CreateVolume does not wait for
+# its time limit. Our copy of that commit goes when our base is newer.
 #
 # This file, hack/test-42aei-image.sh and .github/workflows/image-42aei.yaml can
 # go when upstream reports a zone.
