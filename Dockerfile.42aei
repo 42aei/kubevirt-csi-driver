@@ -2,7 +2,8 @@
 #
 # What the change does: the node service reports the zone of its node
 # (topology.kubernetes.io/zone), and CreateVolume writes the zone of the first
-# preferred topology on each new volume.
+# preferred, or else requisite, topology on each new volume. It refuses a
+# topology without a zone.
 #
 # Why it exists: the upstream driver reports no topology, so a pod can be
 # scheduled in a zone where its volume cannot be attached. See
@@ -15,7 +16,7 @@ FROM docker.io/library/golang:1.24.13@sha256:d2d2bc1c84f7e60d7d2438a3836ae7d0c84
 WORKDIR /src/kubevirt-csi-driver
 COPY . .
 RUN go test ./pkg/... ./cmd/...
-RUN go vet ./sanity/...
+RUN go test ./sanity/...
 RUN make build
 
 # The upstream image, pinned, so that the tools in it (mkfs, lsblk) stay the

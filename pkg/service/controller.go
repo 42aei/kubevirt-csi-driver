@@ -192,6 +192,11 @@ func (c *ControllerService) CreateVolume(ctx context.Context, req *csi.CreateVol
 		return nil, err
 	}
 
+	topology, err := accessibleTopology(req.GetAccessibilityRequirements())
+	if err != nil {
+		return nil, err
+	}
+
 	// Prepare parameters for the DataVolume
 	storageClassName := req.Parameters[client.InfraStorageClassNameParameter]
 	storageSize := req.GetCapacityRange().GetRequiredBytes()
@@ -308,26 +313,32 @@ func (c *ControllerService) CreateVolume(ctx context.Context, req *csi.CreateVol
 				serialParameter: serial,
 			},
 			ContentSource:      req.GetVolumeContentSource(),
-			AccessibleTopology: accessibleTopology(req.GetAccessibilityRequirements()),
+			AccessibleTopology: topology,
 		},
 	}, nil
 }
 
-// accessibleTopology returns the zone of the first preferred topology, which is
-// the zone of the node the scheduler selected when the volume binding mode is
-// WaitForFirstConsumer. It returns nil when no zone is preferred.
-func accessibleTopology(requirement *csi.TopologyRequirement) []*csi.Topology {
-	preferred := requirement.GetPreferred()
-	if len(preferred) == 0 {
-		return nil
+// accessibleTopology returns the zone a new volume is accessible from: the zone
+// of the first preferred topology or, when none is preferred, of the first
+// requisite one. With the volume binding mode WaitForFirstConsumer, the first
+// preferred topology is that of the node the scheduler selected.
+// It returns nil when the request has no topology, and an error when the
+// topology to use has no zone, because the volume would get no node affinity.
+func accessibleTopology(requirement *csi.TopologyRequirement) ([]*csi.Topology, error) {
+	topologies := requirement.GetPreferred()
+	if len(topologies) == 0 {
+		topologies = requirement.GetRequisite()
 	}
-	zone := preferred[0].GetSegments()[corev1.LabelTopologyZone]
+	if len(topologies) == 0 {
+		return nil, nil
+	}
+	zone := topologies[0].GetSegments()[corev1.LabelTopologyZone]
 	if zone == "" {
-		return nil
+		return nil, status.Errorf(codes.InvalidArgument, "requested topology has no value for %q", corev1.LabelTopologyZone)
 	}
 	return []*csi.Topology{
 		{Segments: map[string]string{corev1.LabelTopologyZone: zone}},
-	}
+	}, nil
 }
 
 func (c *ControllerService) determineDvSource(ctx context.Context, req *csi.CreateVolumeRequest) (*cdiv1.DataVolumeSource, error) {

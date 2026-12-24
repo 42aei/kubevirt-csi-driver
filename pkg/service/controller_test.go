@@ -279,7 +279,7 @@ var _ = Describe("CreateVolume topology", func() {
 		return result
 	}
 
-	DescribeTable("should answer with the zone of the first preferred topology", func(preferred, requisite []string, expected string) {
+	DescribeTable("should answer with the zone of the first preferred or else requisite topology", func(preferred, requisite []string, expected string) {
 		mock := &ControllerClientMock{}
 		controller := ControllerService{
 			virtClient:              mock,
@@ -310,6 +310,27 @@ var _ = Describe("CreateVolume topology", func() {
 		Entry("both zones, zone-b preferred", []string{"zone-b", "zone-a"}, []string{"zone-a", "zone-b"}, "zone-b"),
 		Entry("both zones, zone-a preferred", []string{"zone-a", "zone-b"}, []string{"zone-a", "zone-b"}, "zone-a"),
 		Entry("strict topology", []string{"zone-b"}, []string{"zone-b"}, "zone-b"),
+		Entry("only requisite", nil, []string{"zone-a"}, "zone-a"),
+	)
+
+	DescribeTable("should refuse a topology without a zone", func(requirement *csi.TopologyRequirement) {
+		mock := &ControllerClientMock{}
+		controller := ControllerService{
+			virtClient:              mock,
+			infraClusterNamespace:   testInfraNamespace,
+			infraClusterLabels:      testInfraLabels,
+			storageClassEnforcement: storageClassEnforcement,
+		}
+		request := getCreateVolumeRequest(getVolumeCapability(corev1.PersistentVolumeFilesystem, csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER))
+		request.AccessibilityRequirements = requirement
+
+		response, err := controller.CreateVolume(context.TODO(), request)
+		Expect(status.Code(err)).To(Equal(codes.InvalidArgument))
+		Expect(response).To(BeNil())
+		Expect(mock.datavolumes).To(BeEmpty())
+	},
+		Entry("preferred", &csi.TopologyRequirement{Preferred: []*csi.Topology{{}}}),
+		Entry("only requisite", &csi.TopologyRequirement{Requisite: []*csi.Topology{{}}}),
 	)
 
 	It("should answer without a topology when the request has none", func() {
