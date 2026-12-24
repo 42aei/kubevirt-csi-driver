@@ -43,6 +43,20 @@ var _ = Describe("IdentityService", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(res.Capabilities).Should(Not(BeEmpty()))
 		})
+		It("should report that volumes are not accessible from every node", func() {
+			res, err := underTest.GetPluginCapabilities(context.Background(), &csi.GetPluginCapabilitiesRequest{})
+			Expect(err).NotTo(HaveOccurred())
+			var services []csi.PluginCapability_Service_Type
+			for _, capability := range res.Capabilities {
+				if service := capability.GetService(); service != nil {
+					services = append(services, service.GetType())
+				}
+			}
+			Expect(services).To(ConsistOf(
+				csi.PluginCapability_Service_CONTROLLER_SERVICE,
+				csi.PluginCapability_Service_VOLUME_ACCESSIBILITY_CONSTRAINTS,
+			))
+		})
 	})
 
 	Describe("Call Probe", func() {

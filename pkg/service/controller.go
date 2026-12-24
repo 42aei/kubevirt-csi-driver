@@ -307,9 +307,27 @@ func (c *ControllerService) CreateVolume(ctx context.Context, req *csi.CreateVol
 				busParameter:    string(bus),
 				serialParameter: serial,
 			},
-			ContentSource: req.GetVolumeContentSource(),
+			ContentSource:      req.GetVolumeContentSource(),
+			AccessibleTopology: accessibleTopology(req.GetAccessibilityRequirements()),
 		},
 	}, nil
+}
+
+// accessibleTopology returns the zone of the first preferred topology, which is
+// the zone of the node the scheduler selected when the volume binding mode is
+// WaitForFirstConsumer. It returns nil when no zone is preferred.
+func accessibleTopology(requirement *csi.TopologyRequirement) []*csi.Topology {
+	preferred := requirement.GetPreferred()
+	if len(preferred) == 0 {
+		return nil
+	}
+	zone := preferred[0].GetSegments()[corev1.LabelTopologyZone]
+	if zone == "" {
+		return nil
+	}
+	return []*csi.Topology{
+		{Segments: map[string]string{corev1.LabelTopologyZone: zone}},
+	}
 }
 
 func (c *ControllerService) determineDvSource(ctx context.Context, req *csi.CreateVolumeRequest) (*cdiv1.DataVolumeSource, error) {

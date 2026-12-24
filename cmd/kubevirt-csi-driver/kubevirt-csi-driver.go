@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v2"
+	corev1 "k8s.io/api/core/v1"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	klog "k8s.io/klog/v2"
 
@@ -159,11 +160,16 @@ func configureNodeService(cfg *config, driver *service.KubevirtCSIDriver) (*serv
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve infra VM for node %q: %w", cfg.nodeName, err)
 	}
-	klog.Infof("Node name: %q, Node ID: %q", cfg.nodeName, nodeID)
+	zone, err := resolveNodeZone(node)
+	if err != nil {
+		return nil, err
+	}
+	klog.Infof("Node name: %q, Node ID: %q, zone: %q", cfg.nodeName, nodeID, zone)
 
 	return driver.
 		WithNodeService(
 			nodeID,
+			zone,
 		).
 		WithIdentityService(
 			tenantClientset,
@@ -204,6 +210,16 @@ func parseLabels(cfg *config) (map[string]string, error) {
 	}
 
 	return infraClusterLabelsMap, nil
+}
+
+// resolveNodeZone returns the zone of the node, or an error if the node has no
+// zone label or an empty one.
+func resolveNodeZone(node *corev1.Node) (string, error) {
+	zone := node.Labels[corev1.LabelTopologyZone]
+	if zone == "" {
+		return "", fmt.Errorf("node %q has no value for label %q", node.Name, corev1.LabelTopologyZone)
+	}
+	return zone, nil
 }
 
 // resolveNodeID resolves the infra cluster VM name and namespace from the node's providerID or annotations.
