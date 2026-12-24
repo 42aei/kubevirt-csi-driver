@@ -1,0 +1,48 @@
+# Builds and tests our image, see Dockerfile.42aei. A pull request publishes
+# nothing; a push to zone-topology publishes the image.
+name: image-42aei
+
+on:
+  pull_request:
+    branches: [zone-topology]
+  push:
+    branches: [zone-topology]
+
+permissions: {}
+
+jobs:
+  test:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sh hack/test-42aei-image.sh
+
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/zone-topology'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/42aei/kubevirt-csi-driver:${{ github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sh hack/test-42aei-image.sh
+      # Log in only after the build, so that the build never sees the login.
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      # "shell: bash" sets pipefail, so that a failed push fails the job.
+      - run: docker push "$IMAGE" | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash

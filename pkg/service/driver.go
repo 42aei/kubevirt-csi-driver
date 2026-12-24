@@ -59,11 +59,13 @@ func (d *KubevirtCSIDriver) WithControllerService(
 	return d
 }
 
-// WithNodeService creates a NodeService targeting the provided node.
+// WithNodeService creates a NodeService targeting the provided node in the
+// provided zone.
 func (d *KubevirtCSIDriver) WithNodeService(
 	nodeID string,
+	zone string,
 ) *KubevirtCSIDriver {
-	d.NodeService = NewNodeService(nodeID)
+	d.NodeService = NewNodeService(nodeID, zone)
 	return d
 }
 

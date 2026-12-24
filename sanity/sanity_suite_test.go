@@ -73,6 +73,7 @@ var _ = ginkgo.BeforeSuite(func() {
 		).
 		WithNodeService(
 			getKey(infraClusterNamespace, nodeID),
+			"zone-a",
 		)
 	gomega.Expect(err).ToNot(gomega.HaveOccurred())
 
