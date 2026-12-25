@@ -68,6 +68,8 @@ jobs:
       KUBEVIRT_CUSTOM_CDI_VERSION: v1.64.0
       ROOK_VERSION: v1.16.6
       SNAPSHOTTER_VERSION: v8.2.0
+      NFS_CSI_VERSION: v4.11.0
+      NFS_SERVER_IMAGE: docker.io/itsthenetwork/nfs-server-alpine@sha256:7fa99ae65c23c5af87dd4300e543a86b119ed15ba61422444207efc7abd0ba20
     strategy:
       fail-fast: false
       matrix:
@@ -75,6 +77,14 @@ jobs:
           - job: split-k8s-suite
             command: ./hack/run-k8s-e2e.sh
             kubevirtci-tag: 2602020920-45c87e16
+          - job: e2e
+            command: ./hack/ci/e2e-latest.sh
+            kubevirtci-tag: 2604010028-69134510
+            nfs: true
+          - job: split-e2e
+            command: ./hack/ci/e2e-latest-split.sh
+            kubevirtci-tag: 2604010028-69134510
+            nfs: true
     name: ${{ matrix.job }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -105,6 +115,7 @@ jobs:
             sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)" || sudo apt-get install -y -qq linux-modules-extra-azure
             sudo modprobe rbd
           }
+          sudo modprobe -a nfs nfsd || true
           sudo truncate -s 30G /ceph-disk.img
           echo "CEPH_DISK=$(sudo losetup --find --show /ceph-disk.img)" >> "$GITHUB_ENV"
           # The node is a container of the Docker of the runner
@@ -152,6 +163,8 @@ jobs:
             kubectl apply -f "$snapshotter/$file.yaml"
           done
           kubectl rollout restart deployment/cdi-deployment -n cdi
+          # The older of the two kubevirtci versions removes this class itself.
+          kubectl delete storageclass standard --ignore-not-found
 
           dir=$(mktemp -d)
           for file in crds common operator cluster-test csi/rbd/storageclass-test csi/rbd/snapshotclass; do
@@ -203,14 +216,68 @@ jobs:
           kubectl delete -f "$dir/check.yaml"
           kubectl get storageclass,volumesnapshotclass,cephcluster,cephblockpool -A
           EOF
+          cat > "$RUNNER_TEMP/scripts/nfs.sh" <<'EOF'
+          #!/bin/bash
+          # Installs the NFS driver as the default provider does, from the same
+          # files, and an NFS server with the name that its storage class uses.
+          set -exo pipefail
+          kubectl() { ./kubevirtci kubectl "$@"; }
+          files="https://raw.githubusercontent.com/kubevirt/kubevirtci/$KUBEVIRTCI_TAG/cluster-provision/gocli/opts/nfscsi/manifests"
+          for file in 0nfs-namespace csi-nfs-controller-rbac csi-nfs-controller csi-nfs-driverinfo csi-nfs-node csi-nfs-sc; do
+            kubectl apply -f "$files/$file.yaml"
+          done
+          curl -sSfL --retry 3 "https://raw.githubusercontent.com/kubernetes-csi/csi-driver-nfs/$NFS_CSI_VERSION/deploy/example/nfs-provisioner/nfs-server.yaml" |
+            sed -e 's/namespace: default/namespace: nfs-csi/' -e '0,/name: nfs-server/s//name: nfs/' \
+              -e "s|image: .*|image: $NFS_SERVER_IMAGE|" -e 's|path: /nfs-vol|path: /var/nfs-vol|' > /tmp/nfs-server.yaml
+          kubectl apply -f /tmp/nfs-server.yaml
+          kubectl rollout status -n nfs-csi deployment/nfs-server --timeout=5m
+          kubectl apply -f "$files/csi-nfs-test-pvc.yaml"
+          kubectl wait -n nfs-csi pvc/pvc-nfs-dynamic --for=jsonpath='{.status.phase}'=Bound --timeout=5m
+          kubectl delete -f "$files/csi-nfs-test-pvc.yaml"
+          EOF
+          cat > "$RUNNER_TEMP/scripts/node-network.sh" <<'EOF'
+          #!/bin/bash
+          set -ex
+          docker exec "$KUBEVIRT_PROVIDER-control-plane" sysctl -w net.ipv4.conf.all.proxy_arp=1 net.ipv4.conf.default.proxy_arp=1
+          EOF
+          cat > "$RUNNER_TEMP/scripts/wait-longer.sh" <<'EOF'
+          #!/bin/bash
+          # The rest of "kubevirtci create-cluster" from its wait on, with more time.
+          set -ex
+          ./kubevirtci kubectl wait cluster -n "$TENANT_CLUSTER_NAMESPACE" kvcluster --for=condition=Ready --timeout=40m
+          for try in $(seq 30); do
+            if ./kubevirtci kubectl-tenant get pods -n kube-system &&
+              ./kubevirtci kubectl get vm -n "$TENANT_CLUSTER_NAMESPACE" -o name | grep kvcluster-md-; then exit 0; fi
+            sleep 1
+          done
+          exit 1
+          EOF
           cat > "$RUNNER_TEMP/scripts/steps.sh" <<'EOF'
           #!/bin/bash
-          # Starts the cluster, adds the storage and runs the test script, which
-          # uses the cluster that it finds.
+          # Starts the cluster, adds the storage and runs the test script. One of
+          # them uses the cluster that it finds. The others would start it again,
+          # so they run without that line.
           set -ex
-          make cluster-up
+          # hack/cluster-up.sh with two additions. The tenant machines look for
+          # the pods in their own network segment, and the network of this
+          # provider only answers that with proxy_arp. The tenant cluster also
+          # gets more time when the wait of 10 minutes is not enough.
+          sed -e 's|^\./kubevirtci up$|&\n/scripts/node-network.sh|' \
+            -e 's#^\./kubevirtci create-cluster$#& || /scripts/wait-longer.sh#' hack/cluster-up.sh > /tmp/cluster-up.sh
+          diff hack/cluster-up.sh /tmp/cluster-up.sh || true
+          test "$(grep -c /scripts/ /tmp/cluster-up.sh)" = 2
+          bash /tmp/cluster-up.sh
           /scripts/storage.sh
-          "$@"
+          if [ "$NFS" = true ]; then
+            /scripts/nfs.sh || echo "NFS is not available: the tests of the storage class infra-fs cannot run"
+          fi
+          if grep -q 'make cluster-up$' "$1" && ! grep -q 'Cluster running' "$1"; then
+            sed '/make cluster-up$/d' "$1" > /tmp/test-script.sh
+            diff "$1" /tmp/test-script.sh || true
+            bash /tmp/test-script.sh
+          else
+            "$@"
+          fi
           EOF
           cat > "$RUNNER_TEMP/scripts/run.sh" <<'EOF'
           #!/bin/bash
@@ -228,13 +295,7 @@ jobs:
           save ceph-csi-log ./kubevirtci kubectl logs -n rook-ceph -l app=csi-rbdplugin -c csi-rbdplugin --tail=400
           save node-containers docker ps -a
           save node-journal docker exec "$KUBEVIRT_PROVIDER-control-plane" journalctl --no-pager -n 1500
-          # When the tenant cluster was too slow for the script, find out how
-          # long it needs. This does not change the result of the job.
-          if [ "$rc" -ne 0 ] && [ "$SECONDS" -lt 7200 ] && grep -q "Wait for tenant cluster" "$ARTIFACTS/build-log.txt" && ! grep -q "Installing networking" "$ARTIFACTS/build-log.txt"; then
-            { date -u +%T
-              timeout 22m ./kubevirtci kubectl wait cluster -n kvcluster kvcluster --for=condition=Ready --timeout=20m
-              date -u +%T; } 2>&1 | tee "$ARTIFACTS/late-tenant.txt"
-          fi
+          save node-network docker exec "$KUBEVIRT_PROVIDER-control-plane" sh -c 'sysctl net.ipv4.conf.all.proxy_arp; ip address; ip route; ip neighbour'
           save tenant-consoles ./kubevirtci kubectl logs -n kvcluster -l kubevirt.io=virt-launcher -c guest-console-log --prefix --tail=3000
           save capk-log ./kubevirtci kubectl logs -n capk-system deployment/capk-controller-manager --all-containers --tail=300
           save cluster-conditions ./kubevirtci kubectl get cluster,kubeadmcontrolplane,machine -n kvcluster -o yaml
@@ -263,6 +324,7 @@ jobs:
             -e JOB_NAME="${{ matrix.job }}" -e JOB_TYPE=presubmit -e ARTIFACTS=/logs/artifacts \
             -e KUBEVIRT_PROVIDER -e KUBEVIRT_CUSTOM_CDI_VERSION -e KUBEVIRTCI_TAG="${{ matrix.kubevirtci-tag }}" \
             -e ROOK_VERSION -e SNAPSHOTTER_VERSION -e CEPH_DISK \
+            -e NFS="${{ matrix.nfs }}" -e NFS_CSI_VERSION -e NFS_SERVER_IMAGE \
             -e CRI_BIN=docker -e DOCKER_HOST=unix:///run/runner-docker.sock -e _cli=/scripts/kubevirtci-cli \
             -v /var/run/docker.sock:/run/runner-docker.sock -v "$(readlink -f "$(which docker)"):/usr/local/bin/docker:ro" \
             -v /run/systemd/resolve/resolv.conf:/etc/resolv.conf:ro \
