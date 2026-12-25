@@ -247,7 +247,8 @@ func parseLabels(cfg *config) (map[string]string, error) {
 
 // resolveNodeZone returns the zone of the node. When the node has no zone label
 // or an empty one it logs a warning and returns "", so that the driver still
-// starts and existing volumes can be used on the node.
+// starts and volumes without a zone, such as those made before topology was
+// enabled, can be used on the node. A volume with a zone cannot be used there.
 func resolveNodeZone(node *corev1.Node) string {
 	zone := node.Labels[corev1.LabelTopologyZone]
 	if zone == "" {

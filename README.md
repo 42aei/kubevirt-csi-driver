@@ -205,7 +205,7 @@ A volume of this driver is a disk in the infra cluster. When the infra storage i
 
 The driver only reports the zone to the tenant cluster, it does not place the disk in the infra cluster. The infra storage class must do that, for example with `volumeBindingMode: WaitForFirstConsumer`. With node-local infra storage, use one zone for each infra node.
 
-The driver reads the label once, when it starts. A node without the label, or with an empty one, reports no zone and logs a warning: existing volumes can still be attached there, but external-provisioner refuses to create a volume for a pod on that node. When a node is labelled or its zone changes later, restart the `kubevirt-csi-node` pod on it.
+The driver reads the label once, when it starts. A node without the label, or with an empty one, reports no zone and logs a warning. Only volumes without a zone can be used there, for example those made before the flag was turned on. A pod whose volume has a zone cannot be scheduled to that node, and external-provisioner refuses to create a volume for a pod on it. When a node is labelled or its zone changes later, restart the `kubevirt-csi-node` pod on it.
 
 PersistentVolumes that exist when the flag is turned on do not get a zone.
 
