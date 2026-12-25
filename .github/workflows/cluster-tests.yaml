@@ -59,6 +59,12 @@ jobs:
   cluster:
     runs-on: ubuntu-latest
     timeout-minutes: 350
+    env:
+      # The runner has 4 CPUs and 16 GB of memory. The defaults, 6 virtual CPUs
+      # and 15360M for the node, leave nothing for the runner itself.
+      KUBEVIRT_NUM_VCPU: "4"
+      KUBEVIRT_MEMORY_SIZE: 14336M
+      KUBEVIRT_NO_ETCD_FSYNC: "true"
     strategy:
       fail-fast: false
       matrix:
@@ -105,11 +111,23 @@ jobs:
           KUBEVIRTCI_TAG=$(git -C cluster-up describe --tags --exact-match)
           export KUBEVIRTCI_TAG
           save() { local name=$1; shift; timeout 120 "$@" > "$ARTIFACTS/$name.txt" 2>&1; }
+          save infra-machines ./kubevirtci kubectl get cluster,machine,kubevirtmachine -A -o wide
+          save node-top ./kubevirtci ssh-infra node01 "top -b -n1 | head -40; free -m; uptime"
+          # When the tenant cluster was too slow for the script, find out how
+          # long it needs. This does not change the result of the job.
+          if [ "$rc" -ne 0 ] && [ "$SECONDS" -lt 7200 ] && ! grep -q "Installing networking" "$ARTIFACTS/build-log.txt"; then
+            { date -u +%T
+              timeout 45m ./kubevirtci kubectl wait cluster -n kvcluster kvcluster --for=condition=Ready --timeout=40m
+              date -u +%T; } 2>&1 | tee "$ARTIFACTS/late-tenant.txt"
+          fi
+          save tenant-consoles ./kubevirtci kubectl logs -n kvcluster -l kubevirt.io=virt-launcher -c guest-console-log --prefix --tail=3000
+          save capk-log ./kubevirtci kubectl logs -n capk-system deployment/capk-controller-manager --all-containers --tail=300
+          save cluster-conditions ./kubevirtci kubectl get cluster,kubeadmcontrolplane,machine -n kvcluster -o yaml
           save infra-nodes ./kubevirtci kubectl describe nodes
           save infra-pods ./kubevirtci kubectl get pods -A -o wide
           save infra-events ./kubevirtci kubectl get events -A --sort-by=.lastTimestamp
           save infra-vmis ./kubevirtci kubectl get vmi,vm,dv,pvc -A -o wide
-          save infra-machines ./kubevirtci kubectl get cluster,machine,kubevirtmachine -A -o wide
+          save infra-machines-end ./kubevirtci kubectl get cluster,machine,kubevirtmachine -A -o wide
           save controller-log ./kubevirtci kubectl logs -n kvcluster deployment/kubevirt-csi-controller --all-containers --prefix --tail=20000
           save tenant-nodes ./kubevirtci kubectl-tenant get nodes -L topology.kubernetes.io/zone -o wide
           save tenant-pods ./kubevirtci kubectl-tenant get pods -A -o wide
@@ -126,6 +144,7 @@ jobs:
           docker run --rm --privileged --name job \
             -e GIMME_GO_VERSION -e GOPATH=/home/prow/go -e PODMAN_IN_CONTAINER_ENABLED=true \
             -e JOB_NAME="${{ matrix.job }}" -e JOB_TYPE=presubmit -e ARTIFACTS=/logs/artifacts \
+            -e KUBEVIRT_NUM_VCPU -e KUBEVIRT_MEMORY_SIZE -e KUBEVIRT_NO_ETCD_FSYNC \
             -v /lib/modules:/lib/modules:ro -v "$DATA:/var/lib/containers" \
             -v "$RUNNER_TEMP/run.sh:/run-job.sh:ro" \
             -v "$PWD:$WORKDIR" -v "$art:/logs/artifacts" -w "$WORKDIR" \
