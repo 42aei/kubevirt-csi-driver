@@ -60,16 +60,21 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 350
     env:
-      # The runner has 4 CPUs and 16 GB of memory. The defaults, 6 virtual CPUs
-      # and 15360M for the node, leave nothing for the runner itself.
-      KUBEVIRT_NUM_VCPU: "4"
-      KUBEVIRT_MEMORY_SIZE: 14336M
+      # The runner is a virtual machine itself. With the default provider, whose
+      # node is a virtual machine too, the tenant machines do not start. The
+      # node of this provider is a container.
+      KUBEVIRT_PROVIDER: kind-1.33
+      # The version that the default provider installs.
+      KUBEVIRT_CUSTOM_CDI_VERSION: v1.64.0
+      ROOK_VERSION: v1.16.6
+      SNAPSHOTTER_VERSION: v8.2.0
     strategy:
       fail-fast: false
       matrix:
         include:
           - job: split-k8s-suite
             command: ./hack/run-k8s-e2e.sh
+            kubevirtci-tag: 2602020920-45c87e16
     name: ${{ matrix.job }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -93,30 +98,141 @@ jobs:
           sudo chmod 600 /swapfile-tests
           sudo mkswap /swapfile-tests
           sudo swapon /swapfile-tests
-          sudo modprobe -a tun ip_tables ip6_tables iptable_nat ip6table_nat br_netfilter nf_tables || true
+          sudo modprobe -a tun vhost_net ip_tables ip6_tables iptable_nat ip6table_nat br_netfilter nf_tables || true
+          # Ceph: the block device module and a disk
+          sudo modprobe rbd || {
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)" || sudo apt-get install -y -qq linux-modules-extra-azure
+            sudo modprobe rbd
+          }
+          sudo truncate -s 30G /ceph-disk.img
+          echo "CEPH_DISK=$(sudo losetup --find --show /ceph-disk.img)" >> "$GITHUB_ENV"
+          # The node is a container of the Docker of the runner
+          sudo mkdir -p /var/log/audit
+          sudo sysctl -w fs.inotify.max_user_instances=8192 fs.inotify.max_user_watches=1048576
+          sudo iptables -P FORWARD ACCEPT
+          # The address at which the scripts expect the registry
+          sudo ip address add 192.168.66.2/32 dev lo
           free -m; df -h
       - name: ${{ matrix.command }}
         run: |
           art="$RUNNER_TEMP/artifacts"
           mkdir -p "$art"
-          cat > "$RUNNER_TEMP/run.sh" <<'EOF'
+          mkdir -p "$RUNNER_TEMP/scripts"
+          cat > "$RUNNER_TEMP/scripts/kubevirtci-cli" <<'EOF'
+          #!/bin/bash
+          # Answers "ports registry", which the default provider has a tool for.
+          case "$*" in
+            *"ports registry") echo 5000 ;;
+            *) echo "not available with this provider: $*" >&2; exit 1 ;;
+          esac
+          EOF
+          cat > "$RUNNER_TEMP/scripts/storage.sh" <<'EOF'
+          #!/bin/bash
+          # Installs what the default provider brings along and this one does not:
+          # the snapshot controller and a Ceph cluster with one disk.
+          set -exo pipefail
+          node="$KUBEVIRT_PROVIDER-control-plane"
+          kubectl() { ./kubevirtci kubectl "$@"; }
+
+          # New block devices must show up in the node.
+          docker exec "$node" sh -exc '
+            mkdir -p /run/hostdev
+            mount -t devtmpfs devtmpfs /run/hostdev
+            for dir in pts shm mqueue; do
+              if mountpoint -q "/dev/$dir"; then mount --rbind "/dev/$dir" "/run/hostdev/$dir"; fi
+            done
+            mount --rbind /run/hostdev /dev'
+          docker exec "$node" ls -l "$CEPH_DISK" /dev/kvm /dev/vhost-net /dev/net/tun
+          docker exec "$node" curl -sSf http://192.168.66.2:5000/v2/
+
+          snapshotter="https://raw.githubusercontent.com/kubernetes-csi/external-snapshotter/$SNAPSHOTTER_VERSION"
+          for file in client/config/crd/snapshot.storage.k8s.io_{volumesnapshotclasses,volumesnapshotcontents,volumesnapshots} \
+              deploy/kubernetes/snapshot-controller/{rbac,setup}-snapshot-controller; do
+            kubectl apply -f "$snapshotter/$file.yaml"
+          done
+          kubectl rollout restart deployment/cdi-deployment -n cdi
+
+          dir=$(mktemp -d)
+          for file in crds common operator cluster-test csi/rbd/storageclass-test csi/rbd/snapshotclass; do
+            curl -sSfL --retry 3 "https://raw.githubusercontent.com/rook/rook/$ROOK_VERSION/deploy/examples/$file.yaml" -o "$dir/$(basename "$file").yaml"
+          done
+          sed -i -e 's/ROOK_CEPH_ALLOW_LOOP_DEVICES: "false"/ROOK_CEPH_ALLOW_LOOP_DEVICES: "true"/' \
+            -e 's/ROOK_CSI_ENABLE_CEPHFS: "true"/ROOK_CSI_ENABLE_CEPHFS: "false"/' \
+            -e 's/CSI_ENABLE_VOLUME_GROUP_SNAPSHOT: "true"/CSI_ENABLE_VOLUME_GROUP_SNAPSHOT: "false"/' "$dir/operator.yaml"
+          sed -i -e 's/useAllDevices: true/useAllDevices: false/' \
+            -e "s|#deviceFilter:|devices: [{name: $CEPH_DISK}]|" "$dir/cluster-test.yaml"
+          grep -E 'LOOP|ENABLE_CEPHFS:|GROUP_SNAPSHOT|evices' "$dir/operator.yaml" "$dir/cluster-test.yaml"
+          for file in crds common operator cluster-test storageclass-test snapshotclass; do
+            kubectl create -f "$dir/$file.yaml"
+          done
+          kubectl wait cephblockpool/replicapool -n rook-ceph --for=jsonpath='{.status.phase}'=Ready --timeout=20m
+          kubectl patch storageclass rook-ceph-block -p '{"metadata":{"annotations":{"storageclass.kubernetes.io/is-default-class":"true"}}}'
+
+          # Check a block volume before the tests depend on it.
+          cat > "$dir/check.yaml" <<'YAML'
+          apiVersion: v1
+          kind: PersistentVolumeClaim
+          metadata: {name: storage-check, namespace: default}
+          spec:
+            accessModes: [ReadWriteOnce]
+            volumeMode: Block
+            storageClassName: rook-ceph-block
+            resources: {requests: {storage: 1Gi}}
+          ---
+          apiVersion: v1
+          kind: Pod
+          metadata: {name: storage-check, namespace: default}
+          spec:
+            restartPolicy: Never
+            containers:
+            - name: check
+              image: quay.io/centos/centos:stream9
+              command: [sh, -exc, "blockdev --getsize64 /dev/check; dd if=/dev/zero of=/dev/check bs=1M count=16 oflag=direct"]
+              volumeDevices: [{name: volume, devicePath: /dev/check}]
+            volumes:
+            - name: volume
+              persistentVolumeClaim: {claimName: storage-check}
+          YAML
+          kubectl create -f "$dir/check.yaml"
+          kubectl wait pod/storage-check -n default --for=jsonpath='{.status.phase}'=Succeeded --timeout=10m || {
+            kubectl describe pvc,pod -n default storage-check
+            exit 1
+          }
+          kubectl logs -n default storage-check
+          kubectl delete -f "$dir/check.yaml"
+          kubectl get storageclass,volumesnapshotclass,cephcluster,cephblockpool -A
+          EOF
+          cat > "$RUNNER_TEMP/scripts/steps.sh" <<'EOF'
+          #!/bin/bash
+          # Starts the cluster, adds the storage and runs the test script, which
+          # uses the cluster that it finds.
+          set -ex
+          make cluster-up
+          /scripts/storage.sh
+          "$@"
+          EOF
+          cat > "$RUNNER_TEMP/scripts/run.sh" <<'EOF'
           #!/bin/bash
           # Runs the command, then saves the state of both clusters.
           set -o pipefail
-          timeout -k 60 300m "$@" 2>&1 | tee "$ARTIFACTS/build-log.txt"
+          timeout -k 60 300m /scripts/steps.sh "$@" 2>&1 | tee "$ARTIFACTS/build-log.txt"
           rc=$?
           echo "$* exit $rc" | tee "$ARTIFACTS/result.txt"
           pkill virtctl
-          KUBEVIRTCI_TAG=$(git -C cluster-up describe --tags --exact-match)
-          export KUBEVIRTCI_TAG
           save() { local name=$1; shift; timeout 120 "$@" > "$ARTIFACTS/$name.txt" 2>&1; }
           save infra-machines ./kubevirtci kubectl get cluster,machine,kubevirtmachine -A -o wide
-          save node-top ./kubevirtci ssh-infra node01 "top -b -n1 | head -40; free -m; uptime"
+          save ceph ./kubevirtci kubectl get cephcluster,cephblockpool,storageclass,volumesnapshotclass -A -o wide
+          save ceph-operator-log ./kubevirtci kubectl logs -n rook-ceph deployment/rook-ceph-operator --tail=400
+          save ceph-osd-prepare-log ./kubevirtci kubectl logs -n rook-ceph -l app=rook-ceph-osd-prepare --all-containers --tail=400
+          save ceph-csi-log ./kubevirtci kubectl logs -n rook-ceph -l app=csi-rbdplugin -c csi-rbdplugin --tail=400
+          save node-containers docker ps -a
+          save node-journal docker exec "$KUBEVIRT_PROVIDER-control-plane" journalctl --no-pager -n 1500
           # When the tenant cluster was too slow for the script, find out how
           # long it needs. This does not change the result of the job.
-          if [ "$rc" -ne 0 ] && [ "$SECONDS" -lt 7200 ] && ! grep -q "Installing networking" "$ARTIFACTS/build-log.txt"; then
+          if [ "$rc" -ne 0 ] && [ "$SECONDS" -lt 7200 ] && grep -q "Wait for tenant cluster" "$ARTIFACTS/build-log.txt" && ! grep -q "Installing networking" "$ARTIFACTS/build-log.txt"; then
             { date -u +%T
-              timeout 45m ./kubevirtci kubectl wait cluster -n kvcluster kvcluster --for=condition=Ready --timeout=40m
+              timeout 22m ./kubevirtci kubectl wait cluster -n kvcluster kvcluster --for=condition=Ready --timeout=20m
               date -u +%T; } 2>&1 | tee "$ARTIFACTS/late-tenant.txt"
           fi
           save tenant-consoles ./kubevirtci kubectl logs -n kvcluster -l kubevirt.io=virt-launcher -c guest-console-log --prefix --tail=3000
@@ -136,18 +252,24 @@ jobs:
           save tenant-driver-pods ./kubevirtci kubectl-tenant get pods -n kubevirt-csi-driver -o yaml
           exit $rc
           EOF
-          chmod +x "$RUNNER_TEMP/run.sh"
+          chmod +x "$RUNNER_TEMP"/scripts/*
           (while sleep 60; do date -u +%T; free -m; df -h / /mnt; uptime; done > "$art/host.txt" 2>&1) &
           monitor=$!
           rc=0
-          docker run --rm --privileged --name job \
+          # The job shares the network of the runner, where the API server and the
+          # registry of the node listen, and starts the node with its Docker.
+          docker run --rm --privileged --name job --network host \
             -e GIMME_GO_VERSION -e GOPATH=/home/prow/go -e PODMAN_IN_CONTAINER_ENABLED=true \
             -e JOB_NAME="${{ matrix.job }}" -e JOB_TYPE=presubmit -e ARTIFACTS=/logs/artifacts \
-            -e KUBEVIRT_NUM_VCPU -e KUBEVIRT_MEMORY_SIZE \
+            -e KUBEVIRT_PROVIDER -e KUBEVIRT_CUSTOM_CDI_VERSION -e KUBEVIRTCI_TAG="${{ matrix.kubevirtci-tag }}" \
+            -e ROOK_VERSION -e SNAPSHOTTER_VERSION -e CEPH_DISK \
+            -e CRI_BIN=docker -e DOCKER_HOST=unix:///run/runner-docker.sock -e _cli=/scripts/kubevirtci-cli \
+            -v /var/run/docker.sock:/run/runner-docker.sock -v "$(readlink -f "$(which docker)"):/usr/local/bin/docker:ro" \
+            -v /run/systemd/resolve/resolv.conf:/etc/resolv.conf:ro \
             -v /lib/modules:/lib/modules:ro -v "$DATA:/var/lib/containers" \
-            -v "$RUNNER_TEMP/run.sh:/run-job.sh:ro" \
+            -v "$RUNNER_TEMP/scripts:/scripts:ro" \
             -v "$PWD:$WORKDIR" -v "$art:/logs/artifacts" -w "$WORKDIR" \
-            --entrypoint /usr/local/bin/runner.sh "$IMAGE" /run-job.sh ${{ matrix.command }} || rc=$?
+            --entrypoint /usr/local/bin/runner.sh "$IMAGE" /scripts/run.sh ${{ matrix.command }} || rc=$?
           kill "$monitor"
           sudo chown -R "$USER" "$art"
           sudo dmesg | tail -200 > "$art/dmesg.txt"
