@@ -105,7 +105,9 @@ jobs:
           docker system prune -af > /dev/null
           root=$(df --output=avail -B1G / | tail -1); mnt=$(df --output=avail -B1G /mnt | tail -1)
           if [ "$mnt" -gt "$root" ]; then data=/mnt/containers; else data=/containers; fi
-          sudo mkdir -p "$data"
+          # podman builds images in /var/tmp, which must not be an overlay either
+          sudo mkdir -p "$data" "$data-tmp"
+          sudo chmod 1777 "$data-tmp"
           echo "DATA=$data" >> "$GITHUB_ENV"
           sudo fallocate -l 16G /swapfile-tests
           sudo chmod 600 /swapfile-tests
@@ -161,6 +163,13 @@ jobs:
           # The start script of the node makes /sys read-only, but a Ceph volume is
           # attached by a write to /sys/bus/rbd.
           docker exec "$node" sh -exc 'mount -o remount,rw /sys; test -w /sys/bus/rbd/add_single_major'
+          # CDI fills block volumes as a user other than root, and asks for this
+          # setting of containerd, which the node does not have by default.
+          docker exec "$node" sh -exc '
+            sed -i "/^ *\[plugins\.\"io\.containerd\.grpc\.v1\.cri\"\] *$/a device_ownership_from_security_context = true" /etc/containerd/config.toml
+            containerd config dump | grep "device_ownership_from_security_context = true"
+            systemctl restart containerd'
+          kubectl wait node --all --for=condition=Ready --timeout=3m
           docker exec "$node" ls -l "$CEPH_DISK" /dev/kvm /dev/vhost-net /dev/net/tun
           docker exec "$node" curl -sSf http://192.168.66.2:5000/v2/
 
@@ -205,8 +214,11 @@ jobs:
           metadata: {name: storage-check, namespace: default}
           spec:
             restartPolicy: Never
+            # The user and the rights that the importer of CDI has
+            securityContext: {runAsNonRoot: true, runAsUser: 107, runAsGroup: 107, fsGroup: 107}
             containers:
             - name: check
+              securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
               image: $CEPH_IMAGE
               command: [sh, -exc, "blockdev --getsize64 /dev/check; dd if=/dev/zero of=/dev/check bs=1M count=16 oflag=direct"]
               volumeDevices: [{name: volume, devicePath: /dev/check}]
@@ -217,6 +229,7 @@ jobs:
           kubectl create -f "$dir/check.yaml"
           kubectl wait pod/storage-check -n default --for=jsonpath='{.status.phase}'=Succeeded --timeout=10m || {
             kubectl describe pvc,pod -n default storage-check
+            kubectl logs -n default storage-check
             exit 1
           }
           kubectl logs -n default storage-check
@@ -280,6 +293,9 @@ jobs:
             -e 's#^\./kubevirtci create-cluster$#& || /scripts/wait-longer.sh#' hack/cluster-up.sh > /tmp/cluster-up.sh
           diff hack/cluster-up.sh /tmp/cluster-up.sh || true
           test "$(grep -c ' || ' /tmp/cluster-up.sh)" = 4
+          # A first build of the driver image, to see a fault before the cluster
+          # starts and to have the base images. The test script builds it again.
+          make image-build || make image-build
           bash /tmp/cluster-up.sh
           if grep -q 'make cluster-up$' "$1" && ! grep -q 'Cluster running' "$1"; then
             sed '/make cluster-up$/d' "$1" > /tmp/test-script.sh
@@ -304,6 +320,8 @@ jobs:
           save ceph-operator-log ./kubevirtci kubectl logs -n rook-ceph deployment/rook-ceph-operator --tail=400
           save ceph-osd-prepare-log ./kubevirtci kubectl logs -n rook-ceph -l app=rook-ceph-osd-prepare --all-containers --tail=400
           save ceph-csi-log ./kubevirtci kubectl logs -n rook-ceph -l app=csi-rbdplugin -c csi-rbdplugin --tail=400
+          save virt-handler-log ./kubevirtci kubectl logs -n kubevirt -l kubevirt.io=virt-handler --all-containers --tail=3000
+          save cdi-log ./kubevirtci kubectl logs -n cdi deployment/cdi-deployment --tail=1000
           save node-containers docker ps -a
           save node-journal docker exec "$KUBEVIRT_PROVIDER-control-plane" journalctl --no-pager -n 1500
           save node-network docker exec "$KUBEVIRT_PROVIDER-control-plane" sh -c 'sysctl net.ipv4.conf.all.proxy_arp; ip address; ip route; ip neighbour'
@@ -318,6 +336,7 @@ jobs:
           save controller-log ./kubevirtci kubectl logs -n kvcluster deployment/kubevirt-csi-controller --all-containers --prefix --tail=20000
           save tenant-nodes ./kubevirtci kubectl-tenant get nodes -L topology.kubernetes.io/zone -o wide
           save tenant-pods ./kubevirtci kubectl-tenant get pods -A -o wide
+          save tenant-events ./kubevirtci kubectl-tenant get events -A --sort-by=.lastTimestamp
           save tenant-csinodes ./kubevirtci kubectl-tenant get csinodes -o yaml
           save tenant-storageclasses ./kubevirtci kubectl-tenant get storageclass -o yaml
           save tenant-driver-start ./kubevirtci kubectl-tenant logs -n kubevirt-csi-driver -l app=kubevirt-csi-driver -c csi-driver --prefix --tail=-1 --limit-bytes=20000 --timestamps
@@ -339,7 +358,7 @@ jobs:
             -e CRI_BIN=docker -e DOCKER_HOST=unix:///run/runner-docker.sock -e _cli=/scripts/kubevirtci-cli \
             -v /var/run/docker.sock:/run/runner-docker.sock -v "$(readlink -f "$(which docker)"):/usr/local/bin/docker:ro" \
             -v /run/systemd/resolve/resolv.conf:/etc/resolv.conf:ro \
-            -v /lib/modules:/lib/modules:ro -v "$DATA:/var/lib/containers" \
+            -v /lib/modules:/lib/modules:ro -v "$DATA:/var/lib/containers" -v "$DATA-tmp:/var/tmp" \
             -v "$RUNNER_TEMP/scripts:/scripts:ro" \
             -v "$PWD:$WORKDIR" -v "$art:/logs/artifacts" -w "$WORKDIR" \
             --entrypoint /usr/local/bin/runner.sh "$IMAGE" /scripts/run.sh ${{ matrix.command }} || rc=$?
