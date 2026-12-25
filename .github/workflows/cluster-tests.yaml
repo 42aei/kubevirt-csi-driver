@@ -67,6 +67,9 @@ jobs:
       # The version that the default provider installs.
       KUBEVIRT_CUSTOM_CDI_VERSION: v1.64.0
       ROOK_VERSION: v1.16.6
+      # The v19.2.3 that the presubmits run. The release file of Rook names the
+      # moving tag v19, and Ceph changed its login in v19.2.6.
+      CEPH_IMAGE: quay.io/ceph/ceph@sha256:af0c5903e901e329adabe219dfc8d0c3efc1f05102a753902f33ee16c26b6cee
       SNAPSHOTTER_VERSION: v8.2.0
       NFS_CSI_VERSION: v4.11.0
       NFS_SERVER_IMAGE: docker.io/itsthenetwork/nfs-server-alpine@sha256:7fa99ae65c23c5af87dd4300e543a86b119ed15ba61422444207efc7abd0ba20
@@ -124,6 +127,7 @@ jobs:
           sudo iptables -P FORWARD ACCEPT
           # The address at which the scripts expect the registry
           sudo ip address add 192.168.66.2/32 dev lo
+          for try in 1 2 3 4 5; do docker pull -q "$IMAGE" && break; sleep 10; done
           free -m; df -h
       - name: ${{ matrix.command }}
         run: |
@@ -160,7 +164,7 @@ jobs:
           snapshotter="https://raw.githubusercontent.com/kubernetes-csi/external-snapshotter/$SNAPSHOTTER_VERSION"
           for file in client/config/crd/snapshot.storage.k8s.io_{volumesnapshotclasses,volumesnapshotcontents,volumesnapshots} \
               deploy/kubernetes/snapshot-controller/{rbac,setup}-snapshot-controller; do
-            kubectl apply -f "$snapshotter/$file.yaml"
+            curl -sSfL "$snapshotter/$file.yaml" | kubectl apply -f -
           done
           kubectl rollout restart deployment/cdi-deployment -n cdi
           # The older of the two kubevirtci versions removes this class itself.
@@ -168,22 +172,22 @@ jobs:
 
           dir=$(mktemp -d)
           for file in crds common operator cluster-test csi/rbd/storageclass-test csi/rbd/snapshotclass; do
-            curl -sSfL --retry 3 "https://raw.githubusercontent.com/rook/rook/$ROOK_VERSION/deploy/examples/$file.yaml" -o "$dir/$(basename "$file").yaml"
+            curl -sSfL "https://raw.githubusercontent.com/rook/rook/$ROOK_VERSION/deploy/examples/$file.yaml" -o "$dir/$(basename "$file").yaml"
           done
           sed -i -e 's/ROOK_CEPH_ALLOW_LOOP_DEVICES: "false"/ROOK_CEPH_ALLOW_LOOP_DEVICES: "true"/' \
             -e 's/ROOK_CSI_ENABLE_CEPHFS: "true"/ROOK_CSI_ENABLE_CEPHFS: "false"/' \
             -e 's/CSI_ENABLE_VOLUME_GROUP_SNAPSHOT: "true"/CSI_ENABLE_VOLUME_GROUP_SNAPSHOT: "false"/' "$dir/operator.yaml"
-          sed -i -e 's/useAllDevices: true/useAllDevices: false/' \
+          sed -i -e 's/useAllDevices: true/useAllDevices: false/' -e "s|image: quay.io/ceph/ceph:.*|image: $CEPH_IMAGE|" \
             -e "s|#deviceFilter:|devices: [{name: $CEPH_DISK}]|" "$dir/cluster-test.yaml"
-          grep -E 'LOOP|ENABLE_CEPHFS:|GROUP_SNAPSHOT|evices' "$dir/operator.yaml" "$dir/cluster-test.yaml"
+          grep -E 'LOOP|ENABLE_CEPHFS:|GROUP_SNAPSHOT|evices|image: ' "$dir/operator.yaml" "$dir/cluster-test.yaml"
           for file in crds common operator cluster-test storageclass-test snapshotclass; do
             kubectl create -f "$dir/$file.yaml"
           done
-          kubectl wait cephblockpool/replicapool -n rook-ceph --for=jsonpath='{.status.phase}'=Ready --timeout=20m
+          kubectl wait cephblockpool/replicapool -n rook-ceph --for=jsonpath='{.status.phase}'=Ready --timeout=12m
           kubectl patch storageclass rook-ceph-block -p '{"metadata":{"annotations":{"storageclass.kubernetes.io/is-default-class":"true"}}}'
 
           # Check a block volume before the tests depend on it.
-          cat > "$dir/check.yaml" <<'YAML'
+          cat > "$dir/check.yaml" <<YAML
           apiVersion: v1
           kind: PersistentVolumeClaim
           metadata: {name: storage-check, namespace: default}
@@ -200,7 +204,7 @@ jobs:
             restartPolicy: Never
             containers:
             - name: check
-              image: quay.io/centos/centos:stream9
+              image: $CEPH_IMAGE
               command: [sh, -exc, "blockdev --getsize64 /dev/check; dd if=/dev/zero of=/dev/check bs=1M count=16 oflag=direct"]
               volumeDevices: [{name: volume, devicePath: /dev/check}]
             volumes:
@@ -224,21 +228,26 @@ jobs:
           kubectl() { ./kubevirtci kubectl "$@"; }
           files="https://raw.githubusercontent.com/kubevirt/kubevirtci/$KUBEVIRTCI_TAG/cluster-provision/gocli/opts/nfscsi/manifests"
           for file in 0nfs-namespace csi-nfs-controller-rbac csi-nfs-controller csi-nfs-driverinfo csi-nfs-node csi-nfs-sc; do
-            kubectl apply -f "$files/$file.yaml"
+            curl -sSfL "$files/$file.yaml" | kubectl apply -f -
           done
-          curl -sSfL --retry 3 "https://raw.githubusercontent.com/kubernetes-csi/csi-driver-nfs/$NFS_CSI_VERSION/deploy/example/nfs-provisioner/nfs-server.yaml" |
+          curl -sSfL "https://raw.githubusercontent.com/kubernetes-csi/csi-driver-nfs/$NFS_CSI_VERSION/deploy/example/nfs-provisioner/nfs-server.yaml" |
             sed -e 's/namespace: default/namespace: nfs-csi/' -e '0,/name: nfs-server/s//name: nfs/' \
               -e "s|image: .*|image: $NFS_SERVER_IMAGE|" -e 's|path: /nfs-vol|path: /var/nfs-vol|' > /tmp/nfs-server.yaml
           kubectl apply -f /tmp/nfs-server.yaml
           kubectl rollout status -n nfs-csi deployment/nfs-server --timeout=5m
-          kubectl apply -f "$files/csi-nfs-test-pvc.yaml"
+          curl -sSfL "$files/csi-nfs-test-pvc.yaml" -o /tmp/nfs-check.yaml
+          kubectl apply -f /tmp/nfs-check.yaml
           kubectl wait -n nfs-csi pvc/pvc-nfs-dynamic --for=jsonpath='{.status.phase}'=Bound --timeout=5m
-          kubectl delete -f "$files/csi-nfs-test-pvc.yaml"
+          kubectl delete -f /tmp/nfs-check.yaml
           EOF
-          cat > "$RUNNER_TEMP/scripts/node-network.sh" <<'EOF'
+          cat > "$RUNNER_TEMP/scripts/after-up.sh" <<'EOF'
           #!/bin/bash
           set -ex
           docker exec "$KUBEVIRT_PROVIDER-control-plane" sysctl -w net.ipv4.conf.all.proxy_arp=1 net.ipv4.conf.default.proxy_arp=1
+          /scripts/storage.sh
+          if [ "$NFS" = true ]; then
+            /scripts/nfs.sh || echo "NFS is not available: the tests of the storage class infra-fs cannot run"
+          fi
           EOF
           cat > "$RUNNER_TEMP/scripts/wait-longer.sh" <<'EOF'
           #!/bin/bash
@@ -258,19 +267,17 @@ jobs:
           # them uses the cluster that it finds. The others would start it again,
           # so they run without that line.
           set -ex
-          # hack/cluster-up.sh with two additions. The tenant machines look for
-          # the pods in their own network segment, and the network of this
-          # provider only answers that with proxy_arp. The tenant cluster also
-          # gets more time when the wait of 10 minutes is not enough.
-          sed -e 's|^\./kubevirtci up$|&\n/scripts/node-network.sh|' \
+          # hack/cluster-up.sh with additions. After the infra cluster is up, the
+          # node answers for the pods with proxy_arp, because the tenant machines
+          # look for them in their own network segment, and the storage is added.
+          # Steps that download are tried twice, and the tenant cluster gets more
+          # time when the wait of 10 minutes is not enough.
+          sed -e 's#^\./kubevirtci up$#& || { ./kubevirtci down; &; }\n/scripts/after-up.sh#' \
+            -e 's#^\./kubevirtci install-.*$#& || &#' \
             -e 's#^\./kubevirtci create-cluster$#& || /scripts/wait-longer.sh#' hack/cluster-up.sh > /tmp/cluster-up.sh
           diff hack/cluster-up.sh /tmp/cluster-up.sh || true
-          test "$(grep -c /scripts/ /tmp/cluster-up.sh)" = 2
+          test "$(grep -c ' || ' /tmp/cluster-up.sh)" = 4
           bash /tmp/cluster-up.sh
-          /scripts/storage.sh
-          if [ "$NFS" = true ]; then
-            /scripts/nfs.sh || echo "NFS is not available: the tests of the storage class infra-fs cannot run"
-          fi
           if grep -q 'make cluster-up$' "$1" && ! grep -q 'Cluster running' "$1"; then
             sed '/make cluster-up$/d' "$1" > /tmp/test-script.sh
             diff "$1" /tmp/test-script.sh || true
@@ -283,6 +290,7 @@ jobs:
           #!/bin/bash
           # Runs the command, then saves the state of both clusters.
           set -o pipefail
+          printf 'retry = 5\nretry-delay = 5\nretry-connrefused\n' > ~/.curlrc
           timeout -k 60 300m /scripts/steps.sh "$@" 2>&1 | tee "$ARTIFACTS/build-log.txt"
           rc=$?
           echo "$* exit $rc" | tee "$ARTIFACTS/result.txt"
@@ -323,7 +331,7 @@ jobs:
             -e GIMME_GO_VERSION -e GOPATH=/home/prow/go -e PODMAN_IN_CONTAINER_ENABLED=true \
             -e JOB_NAME="${{ matrix.job }}" -e JOB_TYPE=presubmit -e ARTIFACTS=/logs/artifacts \
             -e KUBEVIRT_PROVIDER -e KUBEVIRT_CUSTOM_CDI_VERSION -e KUBEVIRTCI_TAG="${{ matrix.kubevirtci-tag }}" \
-            -e ROOK_VERSION -e SNAPSHOTTER_VERSION -e CEPH_DISK \
+            -e ROOK_VERSION -e CEPH_IMAGE -e SNAPSHOTTER_VERSION -e CEPH_DISK \
             -e NFS="${{ matrix.nfs }}" -e NFS_CSI_VERSION -e NFS_SERVER_IMAGE \
             -e CRI_BIN=docker -e DOCKER_HOST=unix:///run/runner-docker.sock -e _cli=/scripts/kubevirtci-cli \
             -v /var/run/docker.sock:/run/runner-docker.sock -v "$(readlink -f "$(which docker)"):/usr/local/bin/docker:ro" \
