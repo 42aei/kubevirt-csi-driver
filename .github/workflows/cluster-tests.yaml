@@ -64,7 +64,6 @@ jobs:
       # and 15360M for the node, leave nothing for the runner itself.
       KUBEVIRT_NUM_VCPU: "4"
       KUBEVIRT_MEMORY_SIZE: 14336M
-      KUBEVIRT_NO_ETCD_FSYNC: "true"
     strategy:
       fail-fast: false
       matrix:
@@ -144,7 +143,7 @@ jobs:
           docker run --rm --privileged --name job \
             -e GIMME_GO_VERSION -e GOPATH=/home/prow/go -e PODMAN_IN_CONTAINER_ENABLED=true \
             -e JOB_NAME="${{ matrix.job }}" -e JOB_TYPE=presubmit -e ARTIFACTS=/logs/artifacts \
-            -e KUBEVIRT_NUM_VCPU -e KUBEVIRT_MEMORY_SIZE -e KUBEVIRT_NO_ETCD_FSYNC \
+            -e KUBEVIRT_NUM_VCPU -e KUBEVIRT_MEMORY_SIZE \
             -v /lib/modules:/lib/modules:ro -v "$DATA:/var/lib/containers" \
             -v "$RUNNER_TEMP/run.sh:/run-job.sh:ro" \
             -v "$PWD:$WORKDIR" -v "$art:/logs/artifacts" -w "$WORKDIR" \
