@@ -158,6 +158,9 @@ jobs:
               if mountpoint -q "/dev/$dir"; then mount --rbind "/dev/$dir" "/run/hostdev/$dir"; fi
             done
             mount --rbind /run/hostdev /dev'
+          # The start script of the node makes /sys read-only, but a Ceph volume is
+          # attached by a write to /sys/bus/rbd.
+          docker exec "$node" sh -exc 'mount -o remount,rw /sys; test -w /sys/bus/rbd/add_single_major'
           docker exec "$node" ls -l "$CEPH_DISK" /dev/kvm /dev/vhost-net /dev/net/tun
           docker exec "$node" curl -sSf http://192.168.66.2:5000/v2/
 
