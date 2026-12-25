@@ -1,0 +1,142 @@
+name: cluster-tests
+
+# Runs the commands of the required presubmits of this driver on GitHub's
+# standard runners, in the image that the presubmits use.
+on:
+  push:
+    branches:
+      - cluster-tests
+      - cluster-tests-base
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: quay.io/kubevirtci/golang:v20261216-e71e158@sha256:ef592bb9ff9650ab5cbf354188e4184277fe1980e5ea15f63524a7e21ca5e5ca
+  GIMME_GO_VERSION: "1.24.13"
+  WORKDIR: /home/prow/go/src/github.com/kubevirt/csi-driver
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  small:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - job: unit-test
+            command: make test
+          - job: linter
+            command: make linter
+          - job: sanity-test
+            command: make sanity-test
+    name: ${{ matrix.job }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: ${{ matrix.command }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/artifacts"
+          docker run --rm --privileged \
+            -e GIMME_GO_VERSION -e GOPATH=/home/prow/go -e PODMAN_IN_CONTAINER_ENABLED=true \
+            -e JOB_NAME="${{ matrix.job }}" -e JOB_TYPE=presubmit -e ARTIFACTS=/logs/artifacts \
+            -v /lib/modules:/lib/modules:ro -v /var/lib/containers \
+            -v "$PWD:$WORKDIR" -v "$RUNNER_TEMP/artifacts:/logs/artifacts" -w "$WORKDIR" \
+            --entrypoint /usr/local/bin/runner.sh "$IMAGE" /bin/sh -c "${{ matrix.command }}" 2>&1 \
+            | tee "$RUNNER_TEMP/artifacts/build-log.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ${{ matrix.job }}
+          path: ${{ runner.temp }}/artifacts
+          retention-days: 14
+
+  cluster:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - job: split-k8s-suite
+            command: ./hack/run-k8s-e2e.sh
+    name: ${{ matrix.job }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare the runner
+        run: |
+          set -x
+          nproc; free -m; df -h; grep -m1 "model name" /proc/cpuinfo
+          sudo chmod 666 /dev/kvm
+          ls -l /dev/kvm
+          nested=$(cat /sys/module/kvm_intel/parameters/nested /sys/module/kvm_amd/parameters/nested 2>/dev/null || true)
+          case "$nested" in Y|1) ;; *) echo "::error::nested virtualization is off: '$nested'"; exit 1;; esac
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache /usr/share/swift /usr/local/share/powershell /usr/share/miniconda
+          docker system prune -af > /dev/null
+          root=$(df --output=avail -B1G / | tail -1); mnt=$(df --output=avail -B1G /mnt | tail -1)
+          if [ "$mnt" -gt "$root" ]; then data=/mnt/containers; else data=/containers; fi
+          sudo mkdir -p "$data"
+          echo "DATA=$data" >> "$GITHUB_ENV"
+          sudo fallocate -l 16G /swapfile-tests
+          sudo chmod 600 /swapfile-tests
+          sudo mkswap /swapfile-tests
+          sudo swapon /swapfile-tests
+          sudo modprobe -a tun ip_tables ip6_tables iptable_nat ip6table_nat br_netfilter nf_tables || true
+          free -m; df -h
+      - name: ${{ matrix.command }}
+        run: |
+          art="$RUNNER_TEMP/artifacts"
+          mkdir -p "$art"
+          cat > "$RUNNER_TEMP/run.sh" <<'EOF'
+          #!/bin/bash
+          # Runs the command, then saves the state of both clusters.
+          set -o pipefail
+          timeout -k 60 300m "$@" 2>&1 | tee "$ARTIFACTS/build-log.txt"
+          rc=$?
+          echo "$* exit $rc" | tee "$ARTIFACTS/result.txt"
+          pkill virtctl
+          KUBEVIRTCI_TAG=$(git -C cluster-up describe --tags --exact-match)
+          export KUBEVIRTCI_TAG
+          save() { local name=$1; shift; timeout 120 "$@" > "$ARTIFACTS/$name.txt" 2>&1; }
+          save infra-nodes ./kubevirtci kubectl describe nodes
+          save infra-pods ./kubevirtci kubectl get pods -A -o wide
+          save infra-events ./kubevirtci kubectl get events -A --sort-by=.lastTimestamp
+          save infra-vmis ./kubevirtci kubectl get vmi,vm,dv,pvc -A -o wide
+          save infra-machines ./kubevirtci kubectl get cluster,machine,kubevirtmachine -A -o wide
+          save controller-log ./kubevirtci kubectl logs -n kvcluster deployment/kubevirt-csi-controller --all-containers --prefix --tail=20000
+          save tenant-nodes ./kubevirtci kubectl-tenant get nodes -L topology.kubernetes.io/zone -o wide
+          save tenant-pods ./kubevirtci kubectl-tenant get pods -A -o wide
+          save tenant-csinodes ./kubevirtci kubectl-tenant get csinodes -o yaml
+          save tenant-storageclasses ./kubevirtci kubectl-tenant get storageclass -o yaml
+          save tenant-driver-start ./kubevirtci kubectl-tenant logs -n kubevirt-csi-driver -l app=kubevirt-csi-driver -c csi-driver --prefix --tail=-1 --limit-bytes=20000 --timestamps
+          save tenant-driver-pods ./kubevirtci kubectl-tenant get pods -n kubevirt-csi-driver -o yaml
+          exit $rc
+          EOF
+          chmod +x "$RUNNER_TEMP/run.sh"
+          (while sleep 60; do date -u +%T; free -m; df -h / /mnt; uptime; done > "$art/host.txt" 2>&1) &
+          monitor=$!
+          rc=0
+          docker run --rm --privileged --name job \
+            -e GIMME_GO_VERSION -e GOPATH=/home/prow/go -e PODMAN_IN_CONTAINER_ENABLED=true \
+            -e JOB_NAME="${{ matrix.job }}" -e JOB_TYPE=presubmit -e ARTIFACTS=/logs/artifacts \
+            -v /lib/modules:/lib/modules:ro -v "$DATA:/var/lib/containers" \
+            -v "$RUNNER_TEMP/run.sh:/run-job.sh:ro" \
+            -v "$PWD:$WORKDIR" -v "$art:/logs/artifacts" -w "$WORKDIR" \
+            --entrypoint /usr/local/bin/runner.sh "$IMAGE" /run-job.sh ${{ matrix.command }} || rc=$?
+          kill "$monitor"
+          sudo chown -R "$USER" "$art"
+          sudo dmesg | tail -200 > "$art/dmesg.txt"
+          exit "$rc"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ${{ matrix.job }}
+          path: ${{ runner.temp }}/artifacts
+          retention-days: 14
